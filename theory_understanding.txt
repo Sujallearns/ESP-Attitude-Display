@@ -1,0 +1,107 @@
+I2C communication method on the ADXL345
+
+So, basically data is coming from the Module to the ESP in bits. SDA of the module is connected to the D2 pin of the ESP board. 
+To send 0 and 1 individually to the ESP we use a pull up resistor ( already attached on the module board) which connects the wire (SDA----D2) to the 3.3V positive supply (only the SDA side).
+To show bit 1 SDA should be pulled HIGH and for bit 0 SDA should be pulled LOW on the module side, whereas the SDA stays released at the ESP side to read the incoming bits.Therefore, if SDA is at 0V  the ESP interprets as bit 0 and if at 3.3V as bit 1. We send all the data one bit after another.
+
+We use SCL as a clock signal pin on the module and clock signal is provided by the ESP board to control the input of the incoming data bits in the storage register of the ESP. Each byte uses 8 clock pulses to pass on 8 bits and a 9th clock to acknowledge all has passed.
+
+
+The ESP consists of a transistor in its side which acts as a switch changing the SDA to connect to ground(0v) or high (3.3V) on the ESP side. We use this switching to represent ACK on the 9th clock pulse when all 8 bits are transferred--- it pulls SDA low for ACK and releases it for NACK. So essentially, during the 8 bit transfer from module to ESP the ESP leaves SDA at NACK and then after transfer it pulls SDA low to ACK.
+
+For example, suppose the module wants to send 10100101:
+- For a 1, the module releases SDA so the resistor brings it HIGH ( because the resistor is connected to 3.3V)
+- For a 0, the module pulls SDA LOW.
+- During those eight bits, the ESP keeps its own SDA switch OFF, so it doesn’t interfere ( from the ESP side it is at NACK).
+- After eight bits, the module releases SDA and lets the ESP acknowledge, which it does by puling SDA to low from the ESP side (ACK).
+
+
+
+Now the ADXL module also needs to know which controller/ chip to respond to and where to send the data. For that we need to know about 2 locations: 
+Device Address-- the address of the sensor/ module ( in this case it is 0x53--- instruction to ESP to talk to this particular device at 0x53 address), and 
+Register Address-- the storage location inside that module to store the data bits it measures one by one. ( in this case this is 0x00 ---- the ESP already knows this beacuse this address is given in the instruction mannual of the module. So, intsruction to ESP to take data from this location 0x00 in that sensor)
+
+Step	Sender	What happens
+1	ESP	Generates START 
+2	ESP	Sends device address 0x53 with write direction --- tells the device at address 0x53 i.e ADXL module that I (ESP) am wrting/ sending/ requesting something to/ from you.
+3	Sensor	Sends ACK
+4	ESP	Sends register address 0x00 --- tells the module that i want to access the data of the register at that address (0x00)
+5	Sensor	Sends ACK
+6	ESP	Generates a repeated START, without releasing the bus with STOP --- basically this process of requesting data ( writing to the module) from the module starts runinng alongside our read process from the module in the next steps beacuse we continuously want to recieve data from the module's particular register.
+7	ESP	Sends device address 0x53 with read direction--- requests the device at 0x53 i.e module to provide the data stored in the register 
+8	Sensor	Sends ACK
+9	Sensor	Sends the register value, expected 0xE5--- sensor sends the data stored in th register to ESP
+10	ESP	Sends NACK because it wants no more bytes
+11	ESP	Generates STOP
+
+Note: how does the Sensor know that the ESP wants to write/ read something?
+The transmitted address byte includes one additional direction bit:
+Operation	Seven-bit address + direction	Actual byte on the wire
+Write	                1010011 + 0	           10100110 = 0xA6
+Read	                1010011 + 1	           10100111 = 0xA7
+
+CODE FOR ALL THIS UNDERSTANDING:
+
+// Select the register we want to read.
+Wire.beginTransmission(0x53);
+Wire.write(0x00);
+
+byte status = Wire.endTransmission(false);
+// false means no STOP: the following read can use a repeated START.
+
+if (status == 0) {
+  // Request one byte, then finish with STOP.
+  byte received = Wire.requestFrom(
+      (uint8_t)0x53,
+      (uint8_t)1,
+      (uint8_t)true
+  );
+
+  if (received == 1) {
+    byte deviceID = Wire.read();
+
+    Serial.print("Device ID: 0x");
+    Serial.println(deviceID, HEX);
+  }
+}
+
+The ADXL345 stores each axis as two BYTES:
+Axis	Low-byte register	High-byte register
+X	0x32	                0x33
+Y	0x34	                0x35
+Z	0x36	                0x37
+
+
+A six-byte read starting at 0x32 obtains all three axes. The ESP acknowledges the first five bytes and NACKs the last. Reading the six bytes together is recommended for coherent measurements.
+Notice the distinction:
+- Within a byte: most-significant bit travels first.
+- Between the two axis bytes: this sensor supplies the low byte first.
+
+
+But the ADXL345 module gives a raw reading in counts. In our configuration, 1 count represents 0.0039g m/s2. Say we have 100 counts as our raw reading for X axis. Since it stores in two bytes, we have High byte as 0x00 and 0x64 as low byte because when we combine them, we have 0x0064 which converts to 100 in decimal notation.
+Also,
+in our project, the Adafruit library performs this conversion for us. When we use:
+
+reading.acceleration.x
+
+you get acceleration in m/s², rather than the raw count.
+
+
+The ESP turns acceleration into angles
+Consider a simple case: tilt around just one axis, with no shaking.
+The acceleration components behave like:
+
+a_x=-gsin(theta), a_z=gcos(theta)
+
+Taking their ratio cancels (g):
+-a_x/a_z=tan(theta)
+That lets us recover the angle using an inverse tangent.
+
+our code uses:
+float pitch = atan2(-ax, sqrt(ay * ay + az * az))
+              * 180.0f / PI;
+
+float roll = atan2(ay, az) * 180.0f / PI;
+
+Then, we use python to get those readings and convert it into an attitude display by deciding pixel change rate based on pitch/ roll change rate.
+Note: I had to adjust the readings of the accelerometer to match the 9.81 m/s2 standard because there was a slight error offset.
